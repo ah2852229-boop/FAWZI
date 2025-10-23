@@ -1,0 +1,7 @@
+{
+  "description": "A hyper-local community support app to connect neighbors for mutual assistance.",
+  "requestFramePermissions": [
+    "geolocation"
+  ],
+  "name": "Untitled"
+}
