@@ -1,6 +1,9 @@
 
 import React, { useState, useEffect, useMemo } from 'react';
 import { createRoot } from 'react-dom/client';
+import { GoogleGenAI } from '@google/genai';
+
+declare var L: any;
 
 // FIX: Define User interface to provide strong typing for user objects.
 interface User {
@@ -14,9 +17,36 @@ interface User {
 const MOCK_DB = {
     USERS: 'neighbornet_users',
     POSTS: 'neighbornet_posts',
+    CHATS: 'neighbornet_chats',
     CURRENT_USER: 'neighbornet_currentUser',
     NOTIFICATIONS: 'neighbornet_notifications',
 };
+
+const geocodeAddress = async (address: string): Promise<string> => {
+    const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+    try {
+        const response = await ai.models.generateContent({
+            model: "gemini-2.5-flash",
+            contents: `Provide the latitude and longitude for this address: "${address}". Return ONLY the coordinates in the format "Lat: [latitude], Lon: [longitude]". Do not include any other text or formatting.`,
+            config: {
+                tools: [{googleMaps: {}}],
+            },
+        });
+
+        const text = response.text.trim();
+        
+        if (parseCoordinates(text)) {
+            return text;
+        } else {
+            console.error("Geocoding failed: Unexpected response format from API:", text);
+            throw new Error("Unexpected response format from API.");
+        }
+    } catch (error) {
+        console.error("Error during geocoding:", error);
+        throw error;
+    }
+};
+
 
 const getFromDB = (key) => {
     try {
@@ -44,6 +74,60 @@ const getInitialUser = (): User | null => {
         console.error('Could not parse user from localStorage', error);
         return null;
     }
+};
+
+const generateAvatar = (name: string): string => {
+    if (!name) return '';
+
+    const getInitials = (nameStr: string): string => {
+        const names = nameStr.split(' ').filter(Boolean);
+        if (names.length > 1) {
+            return `${names[0][0]}${names[names.length - 1][0]}`.toUpperCase();
+        }
+        if (names.length === 1 && names[0].length > 1) {
+            return names[0].substring(0, 2).toUpperCase();
+        }
+        return 'NN'; // NeighborNet
+    };
+
+    const hashCode = (str: string): number => {
+        let hash = 0;
+        for (let i = 0; i < str.length; i++) {
+           hash = str.charCodeAt(i) + ((hash << 5) - hash);
+        }
+        return hash;
+    }
+
+    const intToRGB = (i: number): string => {
+        // Ensure the generated color is not too light to provide good contrast with white text
+        const c = (i & 0x00FFFFFF);
+        let r = (c & 0xFF0000) >> 16;
+        let g = (c & 0x00FF00) >> 8;
+        let b = c & 0x0000FF;
+        
+        const brightness = (r * 299 + g * 587 + b * 114) / 1000;
+        if (brightness > 150) {
+            r = Math.max(0, r - 50);
+            g = Math.max(0, g - 50);
+            b = Math.max(0, b - 50);
+        }
+        const finalColor = (r << 16) | (g << 8) | b;
+        return finalColor.toString(16).padStart(6, '0').toUpperCase();
+    }
+    
+    const initials = getInitials(name);
+    const color = intToRGB(hashCode(name));
+
+    const svg = `
+        <svg width="150" height="150" viewBox="0 0 150 150" xmlns="http://www.w3.org/2000/svg">
+            <rect width="100%" height="100%" fill="#${color}" />
+            <text x="50%" y="55%" dominant-baseline="middle" text-anchor="middle" font-family="'Inter', sans-serif" font-size="60px" font-weight="600" fill="#ffffff">
+                ${initials}
+            </text>
+        </svg>
+    `.trim();
+
+    return `data:image/svg+xml;base64,${btoa(svg)}`;
 };
 
 // Helper to find mentions in text and return user names
@@ -74,11 +158,12 @@ const findMentions = (text: string, userMap: Record<string, User>, authorName: s
 
 const App = () => {
     const [currentUser, setCurrentUser] = useState<User | null>(getInitialUser);
-    const [view, setView] = useState('feed'); // Manages view inside the app ('feed', 'profile')
+    const [view, setView] = useState('feed'); // Manages view inside the app ('feed', 'profile', 'chats')
     const [authView, setAuthView] = useState('login'); // Manages login/signup view
     const [posts, setPosts] = useState(() => getFromDB(MOCK_DB.POSTS));
     // FIX: Type the 'users' state with the User interface.
     const [users, setUsers] = useState<User[]>(() => getFromDB(MOCK_DB.USERS));
+    const [chats, setChats] = useState(() => getFromDB(MOCK_DB.CHATS));
     const [notifications, setNotifications] = useState(() => getFromDB(MOCK_DB.NOTIFICATIONS));
     const [modal, setModal] = useState({ isOpen: false, type: null, data: null });
 
@@ -90,6 +175,10 @@ const App = () => {
     useEffect(() => {
         saveToDB(MOCK_DB.USERS, users);
     }, [users]);
+    
+    useEffect(() => {
+        saveToDB(MOCK_DB.CHATS, chats);
+    }, [chats]);
 
     useEffect(() => {
         saveToDB(MOCK_DB.NOTIFICATIONS, notifications);
@@ -122,8 +211,47 @@ const App = () => {
         ));
     };
 
+    const findOrCreateChatForPost = (post) => {
+        let chat = chats.find(c => c.postId === post.id);
+        let chatExists = !!chat;
+        
+        if (!chat) {
+            chat = {
+                postId: post.id,
+                members: [post.authorName],
+                messages: [],
+            };
+        }
+
+        if (!chat.members.includes(currentUser.name)) {
+            chat.members.push(currentUser.name);
+        }
+
+        if (!chatExists) {
+             setChats(prev => [...prev, chat]);
+        } else {
+             setChats(prev => prev.map(c => c.postId === post.id ? chat : c));
+        }
+        return chat;
+    };
+
+    const addMessageToChat = (postId, message) => {
+        setChats(prevChats => prevChats.map(chat => {
+            if (chat.postId === postId) {
+                const newMessages = chat.messages ? [...chat.messages, message] : [message];
+                return { ...chat, messages: newMessages };
+            }
+            return chat;
+        }));
+    };
+
     const openModal = (type, data = null) => {
-        setModal({ isOpen: true, type, data });
+        if (type === 'chat' && data.post) {
+            const chatData = findOrCreateChatForPost(data.post);
+            setModal({ isOpen: true, type, data: { ...data, chat: chatData } });
+        } else {
+            setModal({ isOpen: true, type, data });
+        }
     };
 
     const closeModal = () => {
@@ -164,6 +292,10 @@ const App = () => {
                 timestamp: Date.now()
             });
         });
+    };
+    
+    const deletePost = (postId) => {
+        setPosts(prev => prev.filter(p => p.id !== postId));
     };
 
     const addComment = (postId, comment) => {
@@ -212,6 +344,27 @@ const App = () => {
                     {modal.type === 'postForm' && <PostForm addPost={addPost} updatePost={updatePost} currentUser={currentUser} closeModal={closeModal} postToEdit={modal.data} users={users} />}
                     {modal.type === 'feedback' && <FeedbackForm closeModal={closeModal} />}
                     {modal.type === 'guidelines' && <CommunityGuidelines />}
+                    {modal.type === 'deleteConfirm' && <DeleteConfirmation postData={modal.data} closeModal={closeModal} deletePost={deletePost} />}
+                    {modal.type === 'viewPost' && modal.data.post && (
+                        <PostCard 
+                            post={modal.data.post} 
+                            author={userMap[modal.data.post.authorName]} 
+                            currentUser={currentUser} 
+                            openModal={openModal} 
+                            addComment={addComment} 
+                            userMap={userMap} 
+                            users={users} 
+                        />
+                    )}
+                    {modal.type === 'chat' && modal.data.post && (
+                        <ChatView
+                            post={modal.data.post}
+                            chat={modal.data.chat}
+                            currentUser={currentUser}
+                            userMap={userMap}
+                            addMessageToChat={addMessageToChat}
+                        />
+                    )}
                 </div>
             </div>
         );
@@ -229,6 +382,13 @@ const App = () => {
                 return <Feed posts={posts} userMap={userMap} currentUser={currentUser} openModal={openModal} addComment={addComment} users={users} />;
             case 'profile':
                 return <Profile currentUser={currentUser} posts={posts.filter(p => p.authorName === currentUser.name)} updateUser={updateUser} openModal={openModal} addComment={addComment} userMap={userMap} users={users} />;
+            case 'chats':
+                return <ChatListView 
+                    chats={chats.filter(c => c.members.includes(currentUser.name))} 
+                    posts={posts} 
+                    currentUser={currentUser} 
+                    openModal={openModal}
+                />;
             default:
                 return <Feed posts={posts} userMap={userMap} currentUser={currentUser} openModal={openModal} addComment={addComment} users={users} />;
         }
@@ -236,7 +396,7 @@ const App = () => {
 
     return (
         <div style={styles.appContainer}>
-            <Header setView={setView} logout={logout} notifications={notifications} currentUser={currentUser} userMap={userMap} markNotificationsAsRead={markNotificationsAsRead} />
+            <Header setView={setView} logout={logout} notifications={notifications} currentUser={currentUser} userMap={userMap} markNotificationsAsRead={markNotificationsAsRead} chats={chats} />
             <main>
                 {renderAppView()}
             </main>
@@ -247,7 +407,7 @@ const App = () => {
     );
 };
 
-const Header = ({ setView, logout, notifications, currentUser, userMap, markNotificationsAsRead }) => {
+const Header = ({ setView, logout, notifications, currentUser, userMap, markNotificationsAsRead, chats }) => {
     const [showNotifications, setShowNotifications] = useState(false);
     
     const unreadCount = notifications.filter(n => n.recipientName === currentUser.name && !n.read).length;
@@ -263,11 +423,22 @@ const Header = ({ setView, logout, notifications, currentUser, userMap, markNoti
         }
     };
     
+    const unreadChatCount = chats
+        .filter(c => c.members.includes(currentUser.name))
+        .filter(c => {
+            if (c.messages.length === 0) return false;
+            const lastMessage = c.messages[c.messages.length - 1];
+            return lastMessage.authorName !== currentUser.name;
+        }).length;
+
     return (
         <header style={styles.header}>
             <h1 style={styles.logo} onClick={() => setView('feed')}>شارعنا</h1>
             <nav style={styles.nav}>
                 <button style={styles.navButton} onClick={() => setView('feed')}>Feed</button>
+                <button style={styles.navButton} onClick={() => setView('chats')}>
+                    Chats {unreadChatCount > 0 && <span style={styles.notificationBadge}>{unreadChatCount}</span>}
+                </button>
                 <button style={styles.navButton} onClick={() => setView('profile')}>Profile</button>
                 <div style={{ position: 'relative' }}>
                     <button style={styles.navButton} onClick={handleNotificationClick}>
@@ -357,7 +528,7 @@ const SignUp = ({ setView, addUser, setCurrentUser }) => {
             return;
         }
 
-        const newUser = { name, email, password, address, profilePicture: `https://i.pravatar.cc/150?u=${email}` };
+        const newUser = { name, email, password, address, profilePicture: generateAvatar(name) };
         addUser(newUser);
         setCurrentUser(newUser);
     };
@@ -405,6 +576,7 @@ const haversineDistance = (coords1, coords2) => {
 const Feed = ({ posts, userMap, currentUser, openModal, addComment, users }) => {
     const [filter, setFilter] = useState('All');
     const [viewMode, setViewMode] = useState('list'); // 'list' or 'map'
+    const [highlightedPost, setHighlightedPost] = useState(null);
     
     const NEARBY_RADIUS_KM = 5; // 5km radius for "nearby"
 
@@ -433,6 +605,11 @@ const Feed = ({ posts, userMap, currentUser, openModal, addComment, users }) => 
         return sortedPosts;
     }, [posts, filter, currentUserCoords, userMap]);
 
+    const handlePostSelect = (post) => {
+        setHighlightedPost(post);
+        setViewMode('map');
+    };
+
     return (
         <div>
             <div style={styles.controlsContainer}>
@@ -457,11 +634,11 @@ const Feed = ({ posts, userMap, currentUser, openModal, addComment, users }) => 
             {viewMode === 'list' ? (
                 <div>
                 {filteredPosts.length > 0 ? filteredPosts.map(post => (
-                    <PostCard key={post.id} post={post} author={userMap[post.authorName]} currentUser={currentUser} openModal={openModal} addComment={addComment} userMap={userMap} users={users} />
+                    <PostCard key={post.id} post={post} author={userMap[post.authorName]} currentUser={currentUser} openModal={openModal} addComment={addComment} userMap={userMap} users={users} onPostSelect={handlePostSelect} />
                 )) : <p style={styles.emptyState}>{filter === 'Nearby' && !currentUserCoords ? 'Your location is not set. Please update your profile.' : 'No posts match the current filter.'}</p>}
                 </div>
             ) : (
-                <MapView posts={filteredPosts} userMap={userMap} />
+                <MapView posts={filteredPosts} userMap={userMap} openModal={openModal} currentUser={currentUser} highlightedPost={highlightedPost} />
             )}
         </div>
     );
@@ -477,37 +654,155 @@ const parseCoordinates = (address) => {
     return null;
 };
 
-const MapView = ({ posts, userMap }) => {
-    const BOUNDING_BOX = { minLat: -90, maxLat: 90, minLon: -180, maxLon: 180 };
+const MapView = ({ posts, userMap, openModal, currentUser, highlightedPost }) => {
+    const mapRef = React.useRef(null);
+    const mapInstanceRef = React.useRef(null);
+    const markersRef = React.useRef({});
+    const [userCoords, setUserCoords] = useState(null);
 
-    const postsWithCoords = posts.map(post => {
+    const postsWithCoords = useMemo(() => posts.map(post => {
         const author = userMap[post.authorName];
         const coords = author ? parseCoordinates(author.address) : null;
         return { ...post, coords };
-    }).filter(p => p.coords !== null);
+    }).filter(p => p.coords !== null), [posts, userMap]);
 
-    return (
-        <div style={styles.mapContainer}>
-            {postsWithCoords.map(post => {
-                const { lat, lon } = post.coords;
-                const percentY = ((lat - BOUNDING_BOX.minLat) / (BOUNDING_BOX.maxLat - BOUNDING_BOX.minLat)) * 100;
-                const percentX = ((lon - BOUNDING_BOX.minLon) / (BOUNDING_BOX.maxLon - BOUNDING_BOX.minLon)) * 100;
+    useEffect(() => {
+        navigator.geolocation.getCurrentPosition(
+            (position) => {
+                setUserCoords({
+                    lat: position.coords.latitude,
+                    lon: position.coords.longitude,
+                });
+            },
+            () => {
+                const coordsFromProfile = parseCoordinates(currentUser.address);
+                if (coordsFromProfile) {
+                    setUserCoords(coordsFromProfile);
+                }
+                console.error("Geolocation permission denied. Falling back to profile address.");
+            },
+            { enableHighAccuracy: true }
+        );
+    }, [currentUser.address]);
 
-                const dotStyle = {
-                    ...styles.mapDot,
-                    top: `${100 - percentY}%`, 
-                    left: `${percentX}%`,
-                    backgroundColor: post.postType === 'Request' ? 'var(--warning-color)' : 'var(--success-color)',
-                };
+    const handleViewPost = (post) => {
+        openModal('viewPost', { post });
+    };
+
+    useEffect(() => {
+        if (mapRef.current) {
+            const map = mapInstanceRef.current ?? L.map(mapRef.current, { zoomControl: true });
+            if (!mapInstanceRef.current) {
+                mapInstanceRef.current = map;
+                L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+                    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+                }).addTo(map);
+            }
+
+            // Clear existing markers
+            Object.values(markersRef.current).forEach((marker: any) => marker.remove());
+            markersRef.current = {};
+
+            const allPoints = postsWithCoords.map(p => [p.coords.lat, p.coords.lon]);
+            if (userCoords) {
+                allPoints.push([userCoords.lat, userCoords.lon]);
                 
-                return (
-                    <div key={post.id} style={dotStyle} title={post.title}></div>
-                );
-            })}
-             {postsWithCoords.length === 0 && <p style={styles.emptyState}>No posts with location data to display.</p>}
-        </div>
+                const userIcon = L.divIcon({
+                    className: '',
+                    html: `<div style="background-color: var(--primary-color); width: 16px; height: 16px; border-radius: 50%; border: 3px solid white; box-shadow: 0 2px 4px rgba(0,0,0,0.3);"></div>`,
+                    iconSize: [22, 22],
+                    iconAnchor: [11, 11],
+                });
+                const userMarker = L.marker([userCoords.lat, userCoords.lon], { icon: userIcon, zIndexOffset: 1000 }).addTo(map);
+                userMarker.bindPopup("Your Location");
+                markersRef.current['userLocation'] = userMarker;
+            }
+
+            if (allPoints.length > 0) {
+                const bounds = L.latLngBounds(allPoints);
+                map.fitBounds(bounds, { padding: [50, 50] });
+            } else {
+                map.setView([30.0444, 31.2357], 12); // Default to Cairo if no points
+            }
+
+            postsWithCoords.forEach(post => {
+                const author = userMap[post.authorName];
+                if (!author) return;
+
+                const customIcon = L.divIcon({
+                    className: '',
+                    html: `<div style="background-color: ${post.postType === 'Request' ? 'var(--warning-color)' : 'var(--success-color)'}; width: 12px; height: 12px; border-radius: 50%; border: 2px solid white; box-shadow: 0 2px 4px rgba(0,0,0,0.2); cursor: pointer;"></div>`,
+                    iconSize: [16, 16],
+                    iconAnchor: [8, 8],
+                    popupAnchor: [0, -8]
+                });
+
+                const marker = L.marker([post.coords.lat, post.coords.lon], { icon: customIcon }).addTo(map);
+
+                const popupContent = `
+                    <div style="max-width: 200px">
+                        <h4 style="font-size: 1rem; font-weight: 600; margin: 0 0 0.25rem 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${post.title}">${post.title}</h4>
+                        <p style="font-size: 0.85rem; color: var(--text-secondary-color); margin: 0 0 0.75rem 0;">by ${author.name}</p>
+                        <button id="view-post-btn-${post.id}" class="btn-secondary" style="width: 100%; padding: 0.5rem; font-size: 0.9rem;">View Post</button>
+                    </div>
+                `;
+                marker.bindPopup(popupContent);
+
+                marker.on('popupopen', () => {
+                    const btn = document.getElementById(`view-post-btn-${post.id}`);
+                    if (btn) {
+                        btn.addEventListener('click', () => {
+                            handleViewPost(post);
+                            map.closePopup();
+                        });
+                    }
+                });
+
+                markersRef.current[post.id] = marker;
+            });
+        }
+    }, [postsWithCoords, userMap, userCoords]);
+    
+     useEffect(() => {
+        if (highlightedPost && mapInstanceRef.current) {
+            const marker = markersRef.current[highlightedPost.id];
+            const postData = postsWithCoords.find(p => p.id === highlightedPost.id);
+            
+            if (marker && postData?.coords) {
+                const map = mapInstanceRef.current;
+                map.flyTo([postData.coords.lat, postData.coords.lon], 16, {
+                    animate: true,
+                    duration: 1
+                });
+                setTimeout(() => {
+                    marker.openPopup();
+                }, 1000); 
+            }
+        }
+    }, [highlightedPost, postsWithCoords]);
+
+    const hasContent = postsWithCoords.length > 0 || userCoords;
+
+    if (!hasContent) {
+        return (
+            <div style={{...styles.mapContainer, display: 'flex', alignItems: 'center', justifyContent: 'center'}}>
+                <p style={styles.emptyState}>Could not determine your location and no posts are available to display.</p>
+            </div>
+        );
+    }
+    
+    return (
+        <>
+            {postsWithCoords.length === 0 && (
+                <p style={{...styles.emptyState, padding: '1rem 0', margin: '-1rem 0 1rem 0' }}>
+                    Showing your location. There are no posts with location data to display.
+                </p>
+            )}
+            <div ref={mapRef} style={styles.mapContainer}></div>
+        </>
     );
 };
+
 
 // FIX: Add types to function parameters to resolve 'property does not exist on type unknown' errors.
 const renderWithMentions = (text: string, userMap: Record<string, User>) => {
@@ -544,10 +839,11 @@ const renderWithMentions = (text: string, userMap: Record<string, User>) => {
 }
 
 
-const PostCard: React.FC<{ post: any, author: any, currentUser: any, openModal: (type: string, data?: any) => void, addComment: (postId: number, comment: any) => void, userMap: any, users: any[] }> = ({ post, author, currentUser, openModal, addComment, userMap, users }) => {
+const PostCard: React.FC<{ post: any, author: any, currentUser: any, openModal: (type: string, data?: any) => void, addComment: (postId: number, comment: any) => void, userMap: any, users: any[], onPostSelect?: (post: any) => void }> = ({ post, author, currentUser, openModal, addComment, userMap, users, onPostSelect }) => {
     const [showComments, setShowComments] = useState(false);
     const [newComment, setNewComment] = useState('');
     const [mentionQuery, setMentionQuery] = useState('');
+    const [showActionsMenu, setShowActionsMenu] = useState(false);
 
     if (!author) return null; // Don't render if author not found
     
@@ -594,8 +890,18 @@ const PostCard: React.FC<{ post: any, author: any, currentUser: any, openModal: 
         backgroundColor: post.postType === 'Request' ? 'var(--warning-color)' : 'var(--success-color)',
     };
     
+    const handleCardClick = (e) => {
+        // Prevent click from propagating if a button or interactive element inside the card was clicked
+        if (e.target.closest('button, a, input')) {
+            return;
+        }
+        if (onPostSelect) {
+            onPostSelect(post);
+        }
+    };
+
     return (
-        <div style={styles.card}>
+        <div style={{...styles.card, ...(onPostSelect && { cursor: 'pointer' })}} onClick={handleCardClick}>
             <div style={styles.cardHeader}>
                 <div style={styles.authorInfo}>
                     <img src={author.profilePicture} alt={author.name} style={styles.avatar} />
@@ -604,18 +910,33 @@ const PostCard: React.FC<{ post: any, author: any, currentUser: any, openModal: 
                         <p style={styles.postDate}>{new Date(post.timestamp).toLocaleDateString()}</p>
                     </div>
                 </div>
-                 <span style={postTypeStyle}>{post.postType}</span>
+                 <div style={{ position: 'relative' }}>
+                    <button onClick={() => setShowActionsMenu(!showActionsMenu)} style={styles.postMenuButton}>
+                        &#8942;
+                    </button>
+                    {showActionsMenu && (
+                        <div style={styles.postMenuDropdown}>
+                            {currentUser && currentUser.name === post.authorName ? (
+                                <>
+                                    <button style={styles.postMenuItem} onClick={() => { openModal('postForm', post); setShowActionsMenu(false); }}>Edit Post</button>
+                                    <button style={{...styles.postMenuItem, color: 'red'}} onClick={() => { openModal('deleteConfirm', { postId: post.id, postTitle: post.title }); setShowActionsMenu(false); }}>Delete Post</button>
+                                </>
+                            ) : (
+                                <button style={styles.postMenuItem} onClick={() => { alert('Thank you for your report. A moderator will review this post.'); setShowActionsMenu(false); }}>Report Post</button>
+                            )}
+                        </div>
+                    )}
+                </div>
             </div>
             {post.image && <img src={post.image} alt={post.title} style={styles.postImage} />}
             <h3 style={styles.postTitle}>{post.title}</h3>
             <p style={styles.postDescription}>{renderWithMentions(post.description, userMap)}</p>
-             <span style={{...styles.tag, backgroundColor: '#e5e5ea', color: '#6c6c70'}}>{post.category}</span>
+            <div>
+                 <span style={postTypeStyle}>{post.postType}</span>
+                 <span style={{...styles.tag, backgroundColor: '#e5e5ea', color: '#6c6c70', marginRight: '0.5rem'}}>{post.category}</span>
+            </div>
             <div style={styles.cardActions}>
-                 <button className="btn-primary" onClick={() => alert(`Contact ${author.name} at ${author.email}`)}>Contact</button>
-                 {currentUser && currentUser.name === post.authorName && (
-                    <button className="btn-secondary" onClick={() => openModal('postForm', post)}>Edit</button>
-                 )}
-                 <button className="btn-secondary" onClick={() => alert('Thank you for your report. A moderator will review this post.')}>Report</button>
+                 <button className="btn-primary" onClick={() => openModal('chat', { post })}>Join Chat</button>
             </div>
             <div style={styles.commentSection}>
                 <button style={styles.commentsToggle} onClick={() => setShowComments(!showComments)}>
@@ -792,11 +1113,13 @@ const PostForm = ({ addPost, updatePost, currentUser, closeModal, postToEdit, us
 const Profile = ({ currentUser, posts, updateUser, openModal, addComment, userMap, users }) => {
     const [isEditing, setIsEditing] = useState(false);
     const [name, setName] = useState(currentUser.name);
+    const [address, setAddress] = useState(currentUser.address);
     const [profilePicture, setProfilePicture] = useState(currentUser.profilePicture);
     const [currentPassword, setCurrentPassword] = useState('');
     const [newPassword, setNewPassword] = useState('');
     const [confirmPassword, setConfirmPassword] = useState('');
     const [error, setError] = useState('');
+    const [isLoading, setIsLoading] = useState(false);
 
     const handlePictureChange = (e: React.ChangeEvent<HTMLInputElement>) => {
         if (e.target.files && e.target.files[0]) {
@@ -809,13 +1132,28 @@ const Profile = ({ currentUser, posts, updateUser, openModal, addComment, userMa
         }
     };
 
-    const handleSave = () => {
+    const handleSave = async () => {
         setError('');
+        let finalAddress = currentUser.address;
+        const isAddressChanged = address !== currentUser.address;
+
+        if (isAddressChanged && !parseCoordinates(address)) {
+            setIsLoading(true);
+            try {
+                const geocodedAddress = await geocodeAddress(address);
+                finalAddress = geocodedAddress;
+            } catch (e) {
+                setError("Could not verify address. Please provide a more specific location or check your connection.");
+                setIsLoading(false);
+                return;
+            } finally {
+                setIsLoading(false);
+            }
+        } else {
+            finalAddress = address;
+        }
     
-        // By default, keep the existing password
         let passwordToSet = currentUser.password;
-    
-        // A password change is only attempted if the new password fields are not empty.
         const isChangingPassword = newPassword || confirmPassword;
     
         if (isChangingPassword) {
@@ -831,7 +1169,6 @@ const Profile = ({ currentUser, posts, updateUser, openModal, addComment, userMa
                 setError('New passwords do not match.');
                 return;
             }
-            // If all validations pass, set the new password
             passwordToSet = newPassword;
         }
     
@@ -839,6 +1176,7 @@ const Profile = ({ currentUser, posts, updateUser, openModal, addComment, userMa
             ...currentUser,
             name,
             profilePicture,
+            address: finalAddress,
             password: passwordToSet,
         };
         
@@ -851,6 +1189,7 @@ const Profile = ({ currentUser, posts, updateUser, openModal, addComment, userMa
 
     const handleCancel = () => {
         setName(currentUser.name);
+        setAddress(currentUser.address);
         setProfilePicture(currentUser.profilePicture);
         setError('');
         setIsEditing(false);
@@ -873,6 +1212,11 @@ const Profile = ({ currentUser, posts, updateUser, openModal, addComment, userMa
 
                     <div style={{width: '100%', textAlign: 'right'}}>
                         <hr style={styles.hr} />
+                        <h3 style={{...styles.title, textAlign: 'right', fontSize: '1.2rem'}}>Your Details</h3>
+                        <label>Address</label>
+                        <input type="text" placeholder="Enter your full address for accurate location" value={address} onChange={e => setAddress(e.target.value)} />
+                        
+                        <hr style={styles.hr} />
                         <h3 style={{...styles.title, textAlign: 'right', fontSize: '1.2rem'}}>Change Password</h3>
                          <label>Current Password</label>
                         <input type="password" placeholder="Enter current password" value={currentPassword} onChange={e => setCurrentPassword(e.target.value)} />
@@ -885,14 +1229,16 @@ const Profile = ({ currentUser, posts, updateUser, openModal, addComment, userMa
 
                         {error && <p style={styles.error}>{error}</p>}
                         <div style={styles.cardActions}>
-                            <button className="btn-primary" onClick={handleSave}>Save Changes</button>
-                            <button className="btn-secondary" onClick={handleCancel}>Cancel</button>
+                            <button className="btn-primary" onClick={handleSave} disabled={isLoading}>
+                                {isLoading ? 'Verifying Address...' : 'Save Changes'}
+                            </button>
+                            <button className="btn-secondary" onClick={handleCancel} disabled={isLoading}>Cancel</button>
                         </div>
                     </div>
                 </div>
             ) : (
                 <>
-                    <img src={currentUser.profilePicture} alt={currentUser.name} style={{...styles.avatar, width: '120px', height: '120px'}} onError={(e) => { e.currentTarget.src = `https://i.pravatar.cc/150?u=${currentUser.email}` }} />
+                    <img src={currentUser.profilePicture} alt={currentUser.name} style={{...styles.avatar, width: '120px', height: '120px'}} />
                     <h2 style={styles.title}>{currentUser.name}</h2>
                     <p style={styles.profileInfo}>{currentUser.email}</p>
                     <p style={styles.profileInfo}>{currentUser.address}</p>
@@ -946,6 +1292,133 @@ const CommunityGuidelines = () => (
     </div>
 );
 
+const DeleteConfirmation = ({ postData, closeModal, deletePost }) => {
+    const handleDelete = () => {
+        deletePost(postData.postId);
+        closeModal();
+    };
+
+    return (
+        <div>
+            <h2 style={styles.title}>Confirm Deletion</h2>
+            <p style={{textAlign: 'center', marginBottom: '1.5rem'}}>
+                Are you sure you want to delete the post titled "<strong>{postData.postTitle}</strong>"? This action cannot be undone.
+            </p>
+            <div style={{ ...styles.cardActions, justifyContent: 'center' }}>
+                <button className="btn-primary" style={{backgroundColor: 'red'}} onClick={handleDelete}>Confirm Delete</button>
+                <button className="btn-secondary" onClick={closeModal}>Cancel</button>
+            </div>
+        </div>
+    );
+};
+
+const ChatListView = ({ chats, posts, currentUser, openModal }) => {
+    const postMap = useMemo(() => posts.reduce((acc, post) => {
+        acc[post.id] = post;
+        return acc;
+    }, {}), [posts]);
+
+    const sortedChats = [...chats].sort((a, b) => {
+        const lastMsgA = a.messages[a.messages.length - 1];
+        const lastMsgB = b.messages[b.messages.length - 1];
+        if (!lastMsgA) return 1;
+        if (!lastMsgB) return -1;
+        return lastMsgB.timestamp - lastMsgA.timestamp;
+    });
+
+    return (
+        <div>
+            <h2 style={{ ...styles.title, textAlign: 'right', marginBottom: '1.5rem' }}>Your Chats</h2>
+            {sortedChats.length > 0 ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                    {sortedChats.map(chat => {
+                        const post = postMap[chat.postId];
+                        if (!post) return null;
+                        const lastMessage = chat.messages[chat.messages.length - 1];
+                        return (
+                            <div key={chat.postId} style={styles.chatListItem} onClick={() => openModal('chat', { post })}>
+                                <h3 style={{...styles.postTitle, fontSize: '1.1rem', marginBottom: '0.25rem' }}>{post.title}</h3>
+                                {lastMessage ? (
+                                    <p style={styles.chatListSnippet}>
+                                        <strong style={{fontWeight: 500}}>{lastMessage.authorName === currentUser.name ? 'You' : lastMessage.authorName}: </strong>
+                                        {lastMessage.text}
+                                    </p>
+                                ) : (
+                                    <p style={styles.chatListSnippet}>No messages yet. Start the conversation!</p>
+                                )}
+                            </div>
+                        );
+                    })}
+                </div>
+            ) : (
+                <p style={styles.emptyState}>You have not joined any chats yet. Find a post and join the chat!</p>
+            )}
+        </div>
+    );
+};
+
+const ChatView = ({ post, chat, currentUser, userMap, addMessageToChat }) => {
+    const [newMessage, setNewMessage] = useState('');
+    const messagesEndRef = React.useRef(null);
+
+    const scrollToBottom = () => {
+        messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    };
+
+    useEffect(() => {
+        scrollToBottom();
+    }, [chat.messages]);
+    
+    const handleSubmit = (e) => {
+        e.preventDefault();
+        if (!newMessage.trim()) return;
+        const message = {
+            id: Date.now(),
+            authorName: currentUser.name,
+            text: newMessage,
+            timestamp: Date.now(),
+        };
+        addMessageToChat(post.id, message);
+        setNewMessage('');
+    };
+
+    return (
+        <div style={styles.chatContainer}>
+            <h3 style={styles.chatHeader}>{post.title}</h3>
+            <div style={styles.chatMessagesContainer}>
+                {(!chat.messages || chat.messages.length === 0) && (
+                    <p style={styles.emptyStateSmall}>Be the first to send a message!</p>
+                )}
+                {chat.messages && chat.messages.map(msg => {
+                    const author = userMap[msg.authorName];
+                    const isCurrentUser = msg.authorName === currentUser.name;
+                    return (
+                        <div key={msg.id} style={{ ...styles.messageBubbleContainer, justifyContent: isCurrentUser ? 'flex-end' : 'flex-start' }}>
+                            {!isCurrentUser && <img src={author?.profilePicture} style={styles.chatAvatar} alt={author?.name} />}
+                            <div style={{ ...styles.messageBubble, ...(isCurrentUser ? styles.messageBubbleCurrentUser : styles.messageBubbleOtherUser) }}>
+                                {!isCurrentUser && <p style={{...styles.authorName, fontSize: '0.9rem', marginBottom: '0.2rem' }}>{author?.name}</p>}
+                                <p style={{ margin: 0, wordBreak: 'break-word' }}>{msg.text}</p>
+                            </div>
+                        </div>
+                    );
+                })}
+                <div ref={messagesEndRef} />
+            </div>
+            <form onSubmit={handleSubmit} style={styles.chatInputForm}>
+                <input
+                    type="text"
+                    style={styles.chatInput}
+                    value={newMessage}
+                    onChange={(e) => setNewMessage(e.target.value)}
+                    placeholder="Type a message..."
+                    autoFocus
+                />
+                <button type="submit" className="btn-primary" style={{ borderRadius: '8px 0 0 8px' }}>Send</button>
+            </form>
+        </div>
+    );
+};
+
 
 const FloatingActionButton = ({ onClick, icon }) => (
     <button onClick={onClick} style={styles.fab}>
@@ -990,14 +1463,43 @@ const styles: { [key: string]: React.CSSProperties } = {
     fab: { position: 'fixed', bottom: '2rem', left: '2rem', width: '60px', height: '60px', borderRadius: '50%', background: 'var(--primary-color)', color: '#fff', border: 'none', fontSize: '2rem', boxShadow: 'var(--shadow)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000 },
     feedbackButton: { position: 'fixed', bottom: '2rem', right: '2rem', background: 'var(--secondary-color)', color: 'var(--primary-color)', border: '1px solid var(--border-color)', boxShadow: 'var(--shadow)', zIndex: 1000 },
     modalOverlay: { position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.5)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 2000 },
-    modalContent: { background: 'var(--card-background)', padding: '2rem', borderRadius: '12px', width: '90%', maxWidth: '500px', position: 'relative', maxHeight: '90vh', overflowY: 'auto' },
-    closeButton: { position: 'absolute', top: '1rem', left: '1rem', background: 'none', border: 'none', fontSize: '1.5rem', color: 'var(--text-secondary-color)', cursor: 'pointer' },
+    modalContent: { background: 'var(--card-background)', padding: '0', borderRadius: '12px', width: '90%', maxWidth: '500px', position: 'relative', maxHeight: '90vh', overflow: 'hidden', display: 'flex', flexDirection: 'column' },
+    closeButton: { position: 'absolute', top: '1rem', left: '1rem', background: 'none', border: 'none', fontSize: '1.5rem', color: 'var(--text-secondary-color)', cursor: 'pointer', zIndex: 10 },
     input: { width: '100%', padding: '12px', marginBottom: '1rem', borderRadius: '8px', border: '1px solid var(--border-color)', fontSize: '1rem', backgroundColor: 'var(--secondary-color)' },
     profileContainer: { textAlign: 'center', background: 'var(--card-background)', padding: '2rem', borderRadius: '12px', boxShadow: 'var(--shadow)' },
     profileInfo: { color: 'var(--text-secondary-color)', marginBottom: '0.25rem' },
     hr: { border: 'none', borderTop: '1px solid var(--border-color)', margin: '1.5rem 0' },
     mapContainer: { position: 'relative', width: '100%', height: '500px', backgroundColor: '#e5e5ea', borderRadius: '12px', overflow: 'hidden', border: '1px solid var(--border-color)' },
     mapDot: { position: 'absolute', width: '12px', height: '12px', borderRadius: '50%', transform: 'translate(-50%, -50%)', border: '2px solid white', boxShadow: '0 2px 4px rgba(0,0,0,0.2)', cursor: 'pointer' },
+    mapCard: {
+        position: 'absolute',
+        transform: 'translate(-50%, calc(-100% - 10px))',
+        background: 'var(--card-background)',
+        padding: '1rem',
+        borderRadius: '8px',
+        boxShadow: 'var(--shadow)',
+        width: '200px',
+        textAlign: 'left',
+        zIndex: 2,
+    },
+    mapCardTitle: {
+        fontSize: '1rem',
+        fontWeight: 600,
+        marginBottom: '0.25rem',
+        whiteSpace: 'nowrap',
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+    },
+    mapCardAuthor: {
+        fontSize: '0.85rem',
+        color: 'var(--text-secondary-color)',
+        marginBottom: '0.75rem',
+    },
+    mapCardButton: {
+        width: '100%',
+        padding: '0.5rem',
+        fontSize: '0.9rem',
+    },
     profilePictureEditContainer: { position: 'relative', cursor: 'pointer', width: '120px', height: '120px', margin: '0 auto', borderRadius: '50%' },
     profilePictureEditOverlay: {
         position: 'absolute',
@@ -1129,6 +1631,108 @@ const styles: { [key: string]: React.CSSProperties } = {
         padding: '1rem',
         borderBottom: '1px solid var(--border-color)',
         fontSize: '0.9rem'
+    },
+    postMenuButton: {
+        background: 'none',
+        border: 'none',
+        fontSize: '1.5rem',
+        lineHeight: 1,
+        color: 'var(--text-secondary-color)',
+        cursor: 'pointer',
+        padding: '0.25rem',
+    },
+    postMenuDropdown: {
+        position: 'absolute',
+        top: '100%',
+        left: 0,
+        right: 'auto',
+        background: 'var(--card-background)',
+        borderRadius: '8px',
+        boxShadow: 'var(--shadow)',
+        width: '150px',
+        zIndex: 10,
+        border: '1px solid var(--border-color)',
+        overflow: 'hidden',
+    },
+    postMenuItem: {
+        display: 'block',
+        width: '100%',
+        padding: '0.75rem 1rem',
+        background: 'none',
+        border: 'none',
+        textAlign: 'right',
+        fontSize: '0.9rem',
+    },
+    chatListItem: {
+        background: 'var(--card-background)',
+        padding: '1.5rem',
+        borderRadius: '12px',
+        boxShadow: 'var(--shadow)',
+        cursor: 'pointer'
+    },
+    chatListSnippet: {
+        color: 'var(--text-secondary-color)',
+        whiteSpace: 'nowrap',
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+    },
+    chatContainer: {
+        display: 'flex',
+        flexDirection: 'column',
+        height: '100%',
+        width: '100%',
+    },
+    chatHeader: {
+        padding: '1rem 2rem',
+        borderBottom: '1px solid var(--border-color)',
+        textAlign: 'center',
+        flexShrink: 0
+    },
+    chatMessagesContainer: {
+        flex: 1,
+        padding: '1rem',
+        overflowY: 'auto',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '0.75rem',
+    },
+    messageBubbleContainer: {
+        display: 'flex',
+        gap: '0.5rem',
+        alignItems: 'flex-end',
+    },
+    messageBubble: {
+        padding: '0.75rem 1rem',
+        borderRadius: '18px',
+        maxWidth: '75%',
+    },
+    messageBubbleCurrentUser: {
+        backgroundColor: 'var(--primary-color)',
+        color: 'white',
+        borderRadius: '18px 18px 4px 18px',
+    },
+    messageBubbleOtherUser: {
+        backgroundColor: 'var(--secondary-color)',
+        color: 'var(--text-color)',
+        borderRadius: '18px 18px 18px 4px',
+    },
+    chatAvatar: {
+        width: '32px',
+        height: '32px',
+        borderRadius: '50%',
+        objectFit: 'cover',
+    },
+    chatInputForm: {
+        display: 'flex',
+        padding: '1rem',
+        borderTop: '1px solid var(--border-color)',
+        flexShrink: 0
+    },
+    chatInput: {
+        flex: 1,
+        marginBottom: 0,
+        borderRight: 'none',
+        borderRadius: '0 8px 8px 0',
     }
 };
 
